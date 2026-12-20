@@ -10,6 +10,8 @@ atomicwrites = "0.4.2"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
+# build hyper without idna support
+idna_adapter = "=1.0.0"
 
 rss = "2.0"
 maud = "0.28"
@@ -24,5 +26,5 @@ scraper = { version = "0.29.0", features = ["deterministic"] }
 
 jaq-all = "0.4.0"
 
-# build hyper without idna support
-idna_adapter = "=1.0.0"
+regex = { version = "1.13.2", features = ["std"] }
+serde_regex = "1.2.0"

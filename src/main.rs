@@ -34,6 +34,9 @@ pub struct PageConfig {
     mode: Mode,
 
     // HTML options
+    #[serde(default)]
+    #[serde(with = "serde_regex")]
+    html_delete: Option<regex::Regex>,
     item_selector: Option<String>,
     text_selector: Option<String>,
     title_selector: Option<String>,
@@ -253,7 +256,7 @@ fn build_rss(page: &PageConfig, state: &PageState) -> rss::Channel {
                 .title(c.title.as_ref().unwrap_or(&page.name).clone())
                 .link(c.url.as_ref().unwrap_or(&page.url).clone())
                 .description(match &c.body {
-                    ItemBody::Html(t) => t.clone(),
+                    ItemBody::Html(t) => cleanup_html(page, t.clone()),
                     ItemBody::Text(t) => text_to_html(t),
                 })
                 .guid(
@@ -286,6 +289,13 @@ fn build_rss(page: &PageConfig, state: &PageState) -> rss::Channel {
         .link(page.url.clone())
         .items(items)
         .build()
+}
+
+fn cleanup_html(pc: &PageConfig, str: String) -> String {
+    match pc.html_delete {
+        None => str,
+        Some(ref re) => re.replace_all(&str, regex::NoExpand("")).to_string(),
+    }
 }
 
 fn text_to_html(text: &str) -> String {
