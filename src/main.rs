@@ -12,9 +12,15 @@ mod extract;
 struct Config {
     output_dir: PathBuf,
     state_file: PathBuf,
+    #[serde(default = "default_user_agent")]
+    user_agent: String,
 
     #[serde(flatten)]
     pages: BTreeMap<String, PageConfig>,
+}
+
+fn default_user_agent() -> String {
+    "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0".into()
 }
 
 #[derive(Deserialize)]
@@ -140,15 +146,16 @@ impl PageState {
 }
 
 async fn update_pages(
-    configs: &BTreeMap<String, PageConfig>,
+    config: &Config,
     mut states: HashMap<String, PageState>,
 ) -> HashMap<String, PageState> {
     let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0")
+        .user_agent(&config.user_agent)
         .build()
         .unwrap();
 
-    configs
+    config
+        .pages
         .iter()
         .map(|(slug, config)| {
             let state = states.remove(slug);
@@ -358,7 +365,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| toml::from_str(&s).ok())
         .unwrap_or_default();
 
-    let state = update_pages(&config.pages, state).await;
+    let state = update_pages(&config, state).await;
 
     let af = atomicwrites::AtomicFile::new(&state_file, atomicwrites::AllowOverwrite);
     let state_data = toml::to_string(&state)?.into_bytes();
