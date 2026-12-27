@@ -66,13 +66,13 @@ fn extract_multihtml(pc: &PageConfig, document: String) -> Result<Vec<Item>, Err
             .select(&title_sel)
             .next()
             .map(|el| el.text().collect::<String>());
-        let body = ItemBody::Html(
-            item_el
+        let body = ItemBody::Html(ammonia::clean(
+            &item_el
                 .select(&text_sel)
                 .next()
                 .unwrap_or(item_el)
                 .inner_html(),
-        );
+        ));
         let url_el = item_el.select(&url_sel).next().unwrap_or(item_el);
         let url_el_href = url_el.value().attr("href");
         let url_el_src = url_el.value().attr("src");
