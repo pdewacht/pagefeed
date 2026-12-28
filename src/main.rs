@@ -1,5 +1,5 @@
-use futures_util::stream::futures_unordered::FuturesUnordered;
 use futures_util::StreamExt;
+use futures_util::stream::futures_unordered::FuturesUnordered;
 use maud::html;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod extract;
+mod hash;
 
 #[derive(Deserialize)]
 struct Config {
@@ -23,7 +24,7 @@ fn default_user_agent() -> String {
     "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0".into()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Hash)]
 pub struct PageConfig {
     name: String,
     url: String,
@@ -49,7 +50,7 @@ pub struct PageConfig {
     jaq: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Text,
@@ -62,8 +63,21 @@ fn default_interval() -> Duration {
     Duration::from_secs(7200)
 }
 
+fn config_hash(page_config: &PageConfig) -> hash::Hash128 {
+    use std::hash::Hash;
+    let mut hasher = hash::StableSipHasher128::new();
+    page_config.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Serialize, Deserialize)]
 struct PageState {
+    config_hash: hash::Hash128,
+    fetch_result: FetchResult,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FetchResult {
     error: Option<String>,
 
     #[serde(with = "time::serde::rfc3339")]
@@ -91,7 +105,7 @@ pub enum ItemBody {
     Html(String),
 }
 
-impl Default for PageState {
+impl Default for FetchResult {
     fn default() -> Self {
         let now = time::OffsetDateTime::now_utc();
         Self {
@@ -104,7 +118,7 @@ impl Default for PageState {
     }
 }
 
-impl PageState {
+impl FetchResult {
     fn failure(self, now: time::OffsetDateTime, error: String) -> Self {
         Self {
             error: Some(error),
@@ -155,19 +169,26 @@ async fn update_pages(
         .pages
         .iter()
         .map(|(slug, config)| {
+            let config_hash = config_hash(config);
             let state = states.remove(slug);
             async {
-                let updated_state = match state {
-                    None => fetch_page(&client, config, PageState::default()).await,
+                let fetch_result = match state {
+                    None => fetch_page(&client, config, FetchResult::default()).await,
                     Some(state) => {
-                        if is_time_to_fetch(config, &state) {
-                            fetch_page(&client, config, state).await
+                        if state.config_hash != config_hash || is_time_to_fetch(config, &state.fetch_result) {
+                            fetch_page(&client, config, state.fetch_result).await
                         } else {
-                            state
+                            state.fetch_result
                         }
                     }
                 };
-                (slug.clone(), updated_state)
+                (
+                    slug.clone(),
+                    PageState {
+                        config_hash,
+                        fetch_result,
+                    },
+                )
             }
         })
         .collect::<FuturesUnordered<_>>()
@@ -175,15 +196,19 @@ async fn update_pages(
         .await
 }
 
-fn is_time_to_fetch(page: &PageConfig, state: &PageState) -> bool {
+fn is_time_to_fetch(page: &PageConfig, previous_fetch: &FetchResult) -> bool {
     time::OffsetDateTime::now_utc() - Duration::from_secs(60)
         > std::cmp::max(
-            state.last_checked + page.interval,
-            state.last_modified + page.cooldown,
+            previous_fetch.last_checked + page.interval,
+            previous_fetch.last_modified + page.cooldown,
         )
 }
 
-async fn fetch_page(client: &reqwest::Client, page: &PageConfig, state: PageState) -> PageState {
+async fn fetch_page(
+    client: &reqwest::Client,
+    page: &PageConfig,
+    previous_fetch: FetchResult,
+) -> FetchResult {
     let now = time::OffsetDateTime::now_utc();
 
     let mut request;
@@ -197,33 +222,33 @@ async fn fetch_page(client: &reqwest::Client, page: &PageConfig, state: PageStat
             .body(post_json.to_string());
     } else {
         request = client.get(&page.url);
-        if let Some(ref etag) = state.http_etag {
+        if let Some(ref etag) = previous_fetch.http_etag {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag.clone());
         }
     }
 
     let response = match request.send().await {
-        Err(error) => return state.failure(now, format!("{:?}", error)),
+        Err(error) => return previous_fetch.failure(now, format!("{:?}", error)),
         Ok(response) if response.status() == reqwest::StatusCode::NOT_MODIFIED => {
-            return state.not_modified(now)
+            return previous_fetch.not_modified(now);
         }
         Ok(response) if !response.status().is_success() => {
-            return state.failure(now, format!("HTTP status {}", response.status()))
+            return previous_fetch.failure(now, format!("HTTP status {}", response.status()));
         }
         Ok(response) => response,
     };
 
     let etag_header = get_header(&response, reqwest::header::ETAG);
     let document = match response.text().await {
-        Err(error) => return state.failure(now, format!("{:?}", error)),
+        Err(error) => return previous_fetch.failure(now, format!("{:?}", error)),
         Ok(document) => document,
     };
 
     let items = match extract::extract(page, document) {
-        Err(error) => return state.failure(now, format!("{:?}", error)),
+        Err(error) => return previous_fetch.failure(now, format!("{:?}", error)),
         Ok(items) => items,
     };
-    state.update_content(now, etag_header, items)
+    previous_fetch.update_content(now, etag_header, items)
 }
 
 fn get_header(response: &reqwest::Response, header: reqwest::header::HeaderName) -> Option<String> {
@@ -235,16 +260,16 @@ fn get_header(response: &reqwest::Response, header: reqwest::header::HeaderName)
 }
 
 fn item_uuid(content: &Item) -> uuid::Uuid {
-    use uuid::{uuid, Uuid};
+    use uuid::{Uuid, uuid};
     const NAMESPACE: Uuid = uuid!("846a3c88-0db8-11ee-a20b-74d435e57678");
     let bytes = toml::to_string(&content).unwrap().into_bytes();
     Uuid::new_v5(&NAMESPACE, &bytes)
 }
 
-fn build_rss(page: &PageConfig, state: &PageState) -> rss::Channel {
+fn build_rss(page: &PageConfig, result: &FetchResult) -> rss::Channel {
     let mut items: Vec<rss::Item> = vec![];
 
-    if let Some(error) = &state.error {
+    if let Some(error) = &result.error {
         items.push(
             rss::ItemBuilder::default()
                 .title("Error".to_owned())
@@ -254,7 +279,7 @@ fn build_rss(page: &PageConfig, state: &PageState) -> rss::Channel {
         )
     }
 
-    for c in &state.items {
+    for c in &result.items {
         items.push(
             rss::ItemBuilder::default()
                 .title(c.title.as_ref().unwrap_or(&page.name).clone())
@@ -272,7 +297,7 @@ fn build_rss(page: &PageConfig, state: &PageState) -> rss::Channel {
                 .build(),
         )
     }
-    if state.items.is_empty() {
+    if result.items.is_empty() {
         items.push(
             rss::ItemBuilder::default()
                 .title(page.name.clone())
@@ -365,7 +390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_dir = base_path.join(&config.output_dir);
     for (slug, page_config) in &config.pages {
         let page_state = state.get(slug).unwrap();
-        let rss = build_rss(page_config, page_state);
+        let rss = build_rss(page_config, &page_state.fetch_result);
         write_unless_unmodified(
             &output_dir.join(format!("{slug}.xml")),
             rss.to_string().as_bytes(),
